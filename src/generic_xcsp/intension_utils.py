@@ -13,6 +13,7 @@ def replace_placeholders(string, args):
     return string
 
 intension_operators = {
+    "abs",
     "neg",
     "add",
     "sub",
@@ -52,7 +53,7 @@ def parse_intension_group(group):
     
     return "intension", parsed_intension_constraints
 
-def parse_intension_constraint(expression):
+def parse_intension_constraint(expression, open_vocabulary=False):
     """Parses an intension expression in a given problem
 
     Args:
@@ -66,10 +67,14 @@ def parse_intension_constraint(expression):
         expression = expression.text.strip()
     split = re.split(r"\((.*)\)", expression)
     operator = split[0]
-    if operator not in intension_operators:
+    if len(split) == 1 or (not open_vocabulary and operator not in intension_operators):
         # If the expression does not have any further parentheses, return it as a string
         return expression
+    if open_vocabulary and (split[2] or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9.-]*", operator)):
+        raise ValueError(f"Malformed functional expression: {expression}")
     operands_str = split[1]
+    if open_vocabulary and not operands_str:
+        return IntensionNode(operator, [])
     # Recursively parse the operands
     operands = []
     start = 0
@@ -80,9 +85,11 @@ def parse_intension_constraint(expression):
         elif char == ")":
             balance -= 1
         elif char == "," and balance == 0:
-            operands.append(parse_intension_constraint(operands_str[start:i]))
+            operands.append(parse_intension_constraint(operands_str[start:i], open_vocabulary))
             start = i + 1
-    operands.append(parse_intension_constraint(operands_str[start:]))
+    if open_vocabulary and balance != 0:
+        raise ValueError(f"Unbalanced functional expression: {expression}")
+    operands.append(parse_intension_constraint(operands_str[start:], open_vocabulary))
 
     # Return the IntensionNode for the expression
     return IntensionNode(operator, operands)

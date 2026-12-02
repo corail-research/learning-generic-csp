@@ -1,4 +1,5 @@
 import ast
+from itertools import product
 import numpy as np
 from typing import Dict, List
 import xml
@@ -20,92 +21,54 @@ class Variable:
     def __repr__(self):
         return repr(f"""Name: {self.name} Domain: {self.domain}""")
 
+def array_index_range(selector, size, start_index):
+    """Expand one dimension in declared coordinates, including both range endpoints."""
+    stop = start_index + size
+    if not selector:
+        return range(start_index, stop)
+    first, separator, last = selector.partition("..")
+    lo = int(first)
+    hi = int(last) if separator else lo
+    if not start_index <= lo <= hi < stop:
+        raise ValueError(f"Array index {selector!r} outside {start_index}..{stop - 1}")
+    return range(lo, hi + 1)
+
+
+def array_selectors(reference, rank):
+    name, bracket, suffix = reference.partition("[")
+    selectors = suffix[:-1].split("][")
+    if not bracket or not suffix.endswith("]") or len(selectors) != rank:
+        raise ValueError(f"Invalid rank or syntax in array reference {reference!r}")
+    return name, selectors
+
+
 class VariableArray:
-    def __init__(self, size:List[int], variables: List[Variable], variable_type: str = "int"):
+    def __init__(self, size: List[int], variables: List[Variable], variable_type: str = "int", start_index=0):
         self.size = size
         self.variables = {var.name: var for var in variables}
         self.variable_type = variable_type
+        self.start_index = start_index
 
     def get_all_variables_from_implicit_subarray_name(self, subarray_name):
-        """Get the implicit dimensions of a subarray with implicit dimensions
-        for example:
-        - if array x has dimensions [14, 15] and we have subarray x[1][], we would get 15 variables:
-            x[1][0], x[1][1], ..., x[1][14]
-        - if array y has dimensions [14, 15, 16] and we have subarray y[][1][], we would get 14 * 16 variables:
-            y[0][1][0], y[0][1][1], ..., y[0][1][15], y[1][1][0], y[1][1][1], ..., y[1][1][15], ..., y[13][1][0], y[13][1][1], ..., y[13][1][15]
+        return self.get_all_variables_from_shortened_subarray_name(subarray_name)
 
-        Args:
-            variable (str): A variable name with the form "x[1][2][3]"
-
-        Returns:
-            A list of the implicit dimensions
-        """
-        array_name = subarray_name[:subarray_name.find("[")]
-        variable_names = [array_name]
-        raw_dimensions = ast.literal_eval(subarray_name[subarray_name.find("["):].replace("]", "],"))
-        for i, dim in enumerate(raw_dimensions):
-            if not dim:
-                implicit_size = self.size[i]
-                new_variable_names = []
-                for variable_name in variable_names:
-                    for j in range(implicit_size):
-                        new_variable_names.append(f"{variable_name}[{j}]")
-                variable_names = new_variable_names
-            else:
-                for i in range(len(variable_names)):
-                    variable_names[i] += f"{dim}"
-
-        return variable_names
-    
     def get_all_variables_from_shortened_subarray_name(self, subarray_name):
-        """Get the dimensions of a subarray with shortnened dimensions
-        for example:
-        - if array x has dimensions [14, 15] and we have subarray x[1][0..3], we would get 4 variables:
-            x[1][0], x[1][1], x[1][2], x[1][3]
-        - if array y has dimensions [2, 15, 3] and we have subarray y[][1][], we would get 2 * 3 variables:
-            y[0][1][0], y[0][1][1], y[0][1][2],
-            y[1][1][0], y[1][1][1], y[1][1][2]
-
-        Args:
-            variable (str): A variable name with the form "x[1][2][1..3]"
-
-        Returns:
-            A list of the implicit dimensions
-        """
-        subarray_name = subarray_name.replace("..", ",")
-        array_name = subarray_name[:subarray_name.find("[")]
-        variable_names = [array_name]
-        raw_dimensions = ast.literal_eval(subarray_name[subarray_name.find("["):].replace("]", "],"))
-        for i, dim in enumerate(raw_dimensions):
-            if not dim:
-                implicit_size = self.size[i]
-                new_variable_names = []
-                for variable_name in variable_names:
-                    for j in range(implicit_size):
-                        new_variable_names.append(f"{variable_name}[{j}]")
-                variable_names = new_variable_names
-            elif len(dim) > 1:
-                new_variable_names = []
-                for variable_name in variable_names:
-                    for j in range(dim[0], dim[1] + 1):
-                        new_variable_names.append(f"{variable_name}[{j}]")
-                variable_names = new_variable_names
-            else:
-                for i in range(len(variable_names)):
-                    variable_names[i] += f"{dim}"
-
-        return variable_names
+        """Expand whole dimensions, ranges and individual coordinates in lexicographic order."""
+        name, selectors = array_selectors(subarray_name, len(self.size))
+        axes = [array_index_range(selector, size, self.start_index)
+                for selector, size in zip(selectors, self.size)]
+        return [name + "".join(f"[{i}]" for i in indices) for indices in product(*axes)]
 
 class InstanceVariables:
-    def __init__(self, integer_variables: Dict[str, Variable], array_variables: Dict[str, VariableArray]):
+    def __init__(self, integer_variables: Dict[str, Variable], array_variables: Dict[str, VariableArray], collect_domains=True):
         self.integer_variables = integer_variables
         self.array_variables = array_variables
-        domain_union, variable_types = self.get_domain_and_types()
+        domain_union, variable_types = self.get_domain_and_types() if collect_domains else (None, None)
         self.domain_union = domain_union
         self.variable_types = variable_types
     
     def contains_variable(self, variable_name:str):
-        if "[]" in variable_name:
+        if "[]" in variable_name or ".." in variable_name:
             array_name = variable_name[:variable_name.find("[")]
             return array_name in self.array_variables
         if variable_name in self.integer_variables:
@@ -129,7 +92,7 @@ class InstanceVariables:
                 variable_types.add(var.variable_type)
         return sorted(list(domain)), variable_types
 
-def parse_all_variables(variables:List[xml.etree.ElementTree.Element]):
+def parse_all_variables(variables:List[xml.etree.ElementTree.Element], domain_parser=None):
     """Parses all variables in a given instance
 
     Args:
@@ -137,12 +100,12 @@ def parse_all_variables(variables:List[xml.etree.ElementTree.Element]):
     """
     array_vars = variables[0].findall("array")
     base_vars = variables[0].findall("var")
-    parsed_integer_variables = parse_variables(base_vars)
-    parsed_array_variables = parse_array_variables(array_vars)
+    parsed_integer_variables = parse_variables(base_vars, domain_parser or parse_variable_domain)
+    parsed_array_variables = parse_array_variables(array_vars, domain_parser or parse_variable_domain)
     
-    return InstanceVariables(parsed_integer_variables, parsed_array_variables)
+    return InstanceVariables(parsed_integer_variables, parsed_array_variables, collect_domains=domain_parser is None)
 
-def parse_array_variables(array_vars: List[xml.etree.ElementTree.Element]) -> dict:
+def parse_array_variables(array_vars: List[xml.etree.ElementTree.Element], domain_parser=None) -> dict:
     """Parse all array variables and return the output as a dict where keys are the name of the arrays and values are of type List[Variable]
     Args:
         array_vars: list containing all array variables
@@ -154,20 +117,27 @@ def parse_array_variables(array_vars: List[xml.etree.ElementTree.Element]) -> di
         }
     """
     instance_variables = {}
+    domain_parser = domain_parser or parse_variable_domain
     for array in array_vars:
-        # other_domain = None  # domain for other variables
+        other_domain = None
         domain = None
         array_variables = []
         array_name = array.attrib["id"]
         variable_type = array.attrib.get("type", "int")
         array_dimensions = get_array_dimensions(array.attrib["size"])
+        start_index = int(array.get("startIndex", "0"))
         array_domains_parsed = np.zeros(array_dimensions)
         for variable in array:
             if variable.tag == "domain":
-                domain = parse_variable_domain(variable.text, variable_type)
+                domain = domain_parser(variable.text, variable_type)
                 var_names = variable.attrib["for"].split()
                 for new_var_name in var_names:
-                    current_array_dims = new_var_name.replace("]", "").split('[')[1:]
+                    if new_var_name == "others":
+                        other_domain = domain
+                        continue
+                    owner, current_array_dims = array_selectors(new_var_name, len(array_dimensions))
+                    if owner != array_name:
+                        raise ValueError(f"Domain override {new_var_name!r} does not belong to array {array_name!r}")
                     parse_variable(
                         array_name,
                         0,
@@ -177,17 +147,18 @@ def parse_array_variables(array_vars: List[xml.etree.ElementTree.Element]) -> di
                         array_variables,
                         array_dimensions,
                         array_domains_parsed,
-                        variable_type
+                        variable_type,
+                        start_index
                     )
         if domain is None:
-            domain = parse_variable_domain(array.text, variable_type)
+            domain = domain_parser(array.text, variable_type)
 
         for i, val in enumerate(array_domains_parsed.flatten()):
             if val == 0:
-                real_index = list(np.unravel_index(i, tuple(array_dimensions)))
-                new_var = build_variable(array_name, real_index, domain, variable_type)
+                real_index = [start_index + index for index in np.unravel_index(i, tuple(array_dimensions))]
+                new_var = build_variable(array_name, real_index, other_domain if other_domain is not None else domain, variable_type)
                 array_variables.append(new_var)
-        new_array = VariableArray(array_dimensions, array_variables)
+        new_array = VariableArray(array_dimensions, array_variables, variable_type, start_index)
         instance_variables[array_name] = new_array
 
     return instance_variables
@@ -201,7 +172,8 @@ def parse_variable(
     variables:List[Variable],
     sizes:List[int],
     allocated_variables:np.array,
-    variable_type:str = "int"):
+    variable_type:str = "int",
+    start_index: int = 0):
     """Recursively parse variables
 
     Args:
@@ -218,44 +190,32 @@ def parse_variable(
     if dim_index == len(dimensions):
         new_variable = build_variable(var_name, current_position, domain, variable_type)
         variables.append(new_variable)
-        allocated_variables[tuple(current_position)] = 1
+        allocated_variables[tuple(i - start_index for i in current_position)] = 1
         return
-    current_dim = dimensions[dim_index]
-    if current_dim:
-        if ".." in current_dim:
-            dims_range = [int(dim) for dim in current_dim.split("..")]
-            lower_bound = dims_range[0]
-            upper_bound = dims_range[1] + 1
-        else:
-            lower_bound = int(current_dim)
-            upper_bound = int(current_dim) + 1
-        for dim in range(lower_bound, upper_bound):
-            current_position.append(dim)
-            parse_variable(var_name, dim_index+1, dimensions, current_position, domain, variables, sizes, allocated_variables, variable_type)
-            current_position.pop()
-    else:
-        for dim in range(sizes[dim_index]):
-            current_position.append(dim)
-            parse_variable(var_name, dim_index+1, dimensions, current_position, domain, variables, sizes, allocated_variables, variable_type)
-            current_position.pop()
+    for dim in array_index_range(dimensions[dim_index], sizes[dim_index], start_index):
+        current_position.append(dim)
+        parse_variable(var_name, dim_index + 1, dimensions, current_position, domain, variables,
+                       sizes, allocated_variables, variable_type, start_index)
+        current_position.pop()
 
 def build_variable(variable_name:str, current_position:List[int], domain:List[List[int]], variable_type:str = "int"):
     """Create a variable
     """
-    position_as_name = str(current_position).replace(", ", "][")
+    position_as_name = "".join(f"[{i}]" for i in current_position)
     full_variable_name = variable_name + position_as_name
     new_var = Variable(full_variable_name, domain, variable_type)
 
     return new_var
 
-def parse_variables(base_vars):
+def parse_variables(base_vars, domain_parser=None):
     instance_variables = {}
+    domain_parser = domain_parser or parse_variable_domain
     for var in base_vars:
         variable_name = var.attrib["id"]
         variable_type = var.attrib.get("type", "int")
         base_var = var.attrib.get("as")
         if var.text is not None:
-            domain = parse_variable_domain(var.text, variable_type)
+            domain = domain_parser(var.text, variable_type)
         elif base_var is not None:
             domain = instance_variables[base_var].domain
         else:
@@ -282,22 +242,16 @@ def parse_variable_domain(raw_domain:str, variable_type:str = "int"):
         domain: List[Union[int, float]]
     """
     domain = []
-    sub_domains = [dom_element for dom_element in raw_domain.replace("..", ",").replace("infinity", "inf").split(" ")]
-    for sub_domain in sub_domains:
-        if not sub_domain:
-            continue
-        if "," in sub_domain:
-            start, end = map(float, sub_domain.split(","))
+    numeric = int if variable_type == "int" else float
+    for token in raw_domain.replace("infinity", "inf").split():
+        if ".." in token:
+            start, end = map(numeric, token.split(".."))
             if variable_type == "int":
-                start, end = map(int, (start, end))
                 domain.extend(range(start, end + 1))
             else:
                 domain.extend([start, end])
         else:
-            value = float(sub_domain)
-            if variable_type == "int":
-                value = int(value)
-            domain.append(value)
+            domain.append(numeric(token))
     return domain
         
 def parse_arg_variables(arg: str, instance_variables: Dict) -> List[str]:
@@ -312,14 +266,16 @@ def parse_arg_variables(arg: str, instance_variables: Dict) -> List[str]:
     """
     
     variables = []
-    arrays = arg.split()
-    for array in arrays:
-        array_name = array[:array.find("[")]
+    for array in arg.split():
+        array_name, bracket, _ = array.partition("[")
         if ".." in array or "[]" in array:
             new_vars = instance_variables.array_variables[array_name].get_all_variables_from_shortened_subarray_name(array)
             variables.extend(new_vars)
         else:
-            variables.extend(array.split())
+            declared = instance_variables.array_variables.get(array_name) if bracket else None
+            if declared is not None and array not in declared.variables:
+                raise ValueError(f"Undeclared array coordinate {array!r}")
+            variables.append(array)
     
     return variables
 
